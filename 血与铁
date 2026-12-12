@@ -1,0 +1,1312 @@
+local RunService = game:GetService("RunService")
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+WindUI.TransparencyValue = 0.2
+WindUI:SetTheme("Dark")
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local LP = Players.LocalPlayer
+
+local Requests = RS:WaitForChild("Requests", 15)
+local SR = RS:WaitForChild("SelectiveReplication", 15)
+local ReplicateAnimation = SR and SR:FindFirstChild("ReplicateAnimation")
+local RequestDamage = Requests and Requests:FindFirstChild("RequestDamage")
+local VoteEvent = Requests and Requests:FindFirstChild("RequestVoteKick")
+local GC = workspace:WaitForChild("GarbageCollection", 15)
+
+local opts = {
+	Mode      = "最近的一个",
+	Tool      = "Hammer",
+	AutoTool  = true,
+	AltSwitch = true,
+	Interval  = 0.4,
+	MaxDist   = 8,
+	Animate   = true,
+	DoorAuto  = false,
+	DoorDist  = 45,
+	DoorCd    = 1.2,
+	DoorScan  = 0.35,
+	PoseOn    = false,
+	Pitch     = 0,
+	BallShow  = true,
+	DoorBall  = true,
+	BallSize  = 52,
+	TPForce   = false,
+	TPDist    = 7,
+	VoteTarget = nil,
+	VoteMode  = "玩家名字",
+	VoteAuto  = false,
+	VoteDelay = 0.6,
+	VoteBurst = 3,
+	VoteSent  = 0,
+	InfAmmo   = false,
+	RateOn    = false,
+	FireRate  = 60,
+	InfAmmo2  = false,
+	Rate2On   = true,
+	FireRate2 = 500,
+}
+
+local running = false
+local swingIndex = 0
+local doorRunning = false
+local doorLast = {}
+local doorGroup = nil
+local doorRemoteCache = nil
+local poseCache = {char = nil, neck = nil, n0 = nil, base = nil}
+local neckConn = nil
+local applying = false
+local POSE_RENDER = "AutoPoseLock"
+local TP_RENDER = "ForceThirdPerson"
+local origZoom = nil
+local voteRunning = false
+local bulletCount = 0
+local bulletCount2 = 0
+local cooledEnv2 = nil
+
+local R6_NECK_BASE = CFrame.Angles(-math.pi / 2, 0, math.pi)
+
+local function getChar()
+	local char = LP.Character or LP.CharacterAdded:Wait()
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then return nil end
+	return char
+end
+
+local function getHRP()
+	local char = getChar()
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getList()
+	local t = {}
+	if not GC then return t end
+	for _, obj in ipairs(GC:GetChildren()) do
+		local c = obj:FindFirstChild("ConstructCentre")
+		if c and c:IsA("BasePart") then
+			t[#t + 1] = {Name = obj.Name, Centre = c, Model = obj}
+		end
+	end
+	return t
+end
+
+local function nearest(filterName, maxDist)
+	local hrp = getHRP()
+	if not hrp then return nil, math.huge end
+	local best, bestD = nil, math.huge
+	for _, item in ipairs(getList()) do
+		if filterName == "最近的一个" or item.Name == filterName then
+			local d = (item.Centre.Position - hrp.Position).Magnitude
+			if (maxDist == 0 or d <= maxDist) and d < bestD then
+				best, bestD = item, d
+			end
+		end
+	end
+	return best, bestD
+end
+
+local function otherTool(name)
+	if name == "Hammer" then return "Shovel" end
+	if name == "Shovel" then return "Hammer" end
+	return "Hammer"
+end
+
+local function resolveTool(structName, index)
+	local primary = opts.Tool
+	if opts.AutoTool then
+		if string.find(structName, "Barricade") or string.find(structName, "Wall") or string.find(structName, "Crate") then
+			primary = "Hammer"
+		elseif string.find(structName, "Earthwork") or string.find(structName, "Trench") or string.find(structName, "Dirt") then
+			primary = "Shovel"
+		end
+	end
+	if not opts.AltSwitch then return primary end
+	if index % 2 == 0 then return primary end
+	return otherTool(primary)
+end
+
+local function forceEquip(name)
+	local char = getChar()
+	if not char then return nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum then return nil end
+
+	hum:UnequipTools()
+	task.wait(0.12)
+
+	char = LP.Character
+	if not char then return nil end
+	local bp = LP:FindFirstChild("Backpack")
+	if not bp then return nil end
+	local tool = bp:FindFirstChild(name)
+	if not tool then
+		local held = char:FindFirstChild(name)
+		if held then return held end
+		warn("背包里没有 " .. name)
+		return nil
+	end
+
+	hum = char:FindFirstChildOfClass("Humanoid")
+	if not hum then return nil end
+	hum:EquipTool(tool)
+
+	for _ = 1, 8 do
+		local t = char:FindFirstChild(name)
+		if t then return t end
+		task.wait(0.04)
+	end
+	return char:FindFirstChild(name)
+end
+
+local function repairCycle(item)
+	if not item or not RequestDamage then return end
+	local hrp = getHRP()
+	if not hrp then return end
+	if (item.Centre.Position - hrp.Position).Magnitude > (opts.MaxDist == 0 and 999 or opts.MaxDist + 1) then return end
+
+	local toolName = resolveTool(item.Name, swingIndex)
+	local tool = forceEquip(toolName)
+	if not tool then return end
+
+	local centre = item.Centre
+
+	if opts.Animate and ReplicateAnimation then
+		ReplicateAnimation:FireServer("Tool", toolName, "IdleToSwing")
+		task.wait(0.1)
+		ReplicateAnimation:FireServer("Effect", toolName, "Construct")
+	end
+
+	RequestDamage:FireServer(centre, centre.Position, tool, "ConstructMelee", -1)
+
+	if opts.Animate and ReplicateAnimation then
+		task.wait(0.08)
+		ReplicateAnimation:FireServer("Tool", toolName, "SwingToIdle")
+	end
+
+	swingIndex = swingIndex + 1
+end
+
+local function startLoop()
+	if running then return end
+	running = true
+	task.spawn(function()
+		while running do
+			local t0 = os.clock()
+			local ok, err = pcall(function()
+				local item = nearest(opts.Mode, opts.MaxDist)
+				repairCycle(item)
+			end)
+			if not ok then
+				warn("循环异常：" .. tostring(err))
+				forceEquip(opts.Tool)
+				task.wait(0.5)
+			end
+			local rest = opts.Interval - (os.clock() - t0)
+			if rest > 0 then task.wait(rest) end
+		end
+	end)
+end
+
+local function stopLoop()
+	running = false
+end
+
+local function resolveGroup(force)
+	if not force and doorGroup and doorGroup.Parent then return doorGroup end
+	doorGroup = nil
+	doorRemoteCache = nil
+
+	local map = workspace:FindFirstChild("Map", true)
+	if map then
+		local d = map:FindFirstChild("Destructable", true)
+		if d then
+			doorGroup = d
+			return doorGroup
+		end
+	end
+
+	local d2 = workspace:FindFirstChild("Destructable", true)
+	if d2 then
+		doorGroup = d2
+		return doorGroup
+	end
+	return nil
+end
+
+local function collectRemotes(force)
+	if not force and doorRemoteCache then return doorRemoteCache end
+	local list = {}
+	local group = resolveGroup(force)
+	doorRemoteCache = list
+	if not group then return list end
+	for _, obj in ipairs(group:GetDescendants()) do
+		if obj.Name == "Interact" and (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("BindableEvent")) then
+			list[#list + 1] = {remote = obj, group = group}
+		end
+	end
+	return list
+end
+
+local function remotePos(remote, group)
+	local inst = remote
+	while inst and inst ~= group do
+		if inst:IsA("BasePart") then return inst.Position end
+		inst = inst.Parent
+	end
+	return nil
+end
+
+local function fireOne(remote)
+	if remote:IsA("RemoteEvent") then
+		remote:FireServer()
+	elseif remote:IsA("RemoteFunction") then
+		pcall(function() remote:InvokeServer() end)
+	elseif remote:IsA("BindableEvent") then
+		remote:Fire()
+	end
+end
+
+local function fireDoors()
+	local char = LP.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local now = os.clock()
+	local list = collectRemotes(false)
+	if #list == 0 then
+		list = collectRemotes(true)
+	end
+	for _, entry in ipairs(list) do
+		local remote = entry.remote
+		local pos = remotePos(remote, entry.group)
+		local near = true
+		if pos and hrp then
+			near = (pos - hrp.Position).Magnitude <= opts.DoorDist
+		end
+		if near and (now - (doorLast[remote] or 0) >= opts.DoorCd) then
+			doorLast[remote] = now
+			pcall(function() fireOne(remote) end)
+		end
+	end
+end
+
+local function doorStart()
+	if doorRunning then return end
+	doorRunning = true
+	task.spawn(function()
+		while doorRunning do
+			local ok, err = pcall(fireDoors)
+			if not ok then warn("开门异常：" .. tostring(err)) end
+			task.wait(opts.DoorScan)
+		end
+	end)
+end
+
+local function doorStop()
+	doorRunning = false
+end
+
+local function setDoor(state)
+	opts.DoorAuto = state
+	if state then doorStart() else doorStop() end
+end
+
+local function getEnv()
+	local ch = LP.Character
+	if not ch then return nil end
+	local h = ch:FindFirstChild("FirearmHandler")
+	if not h then
+		for _, d in ipairs(ch:GetDescendants()) do
+			if d.Name == "FirearmHandler" then
+				h = d
+				break
+			end
+		end
+	end
+	if not h then return nil end
+	if type(getsenv) ~= "function" then return nil end
+	local ok, env = pcall(getsenv, h)
+	if ok and type(env) == "table" and type(env.BulletFire) == "function" then
+		return env
+	end
+	return nil
+end
+
+local function fireRoutine(env)
+	pcall(function()
+		debug.setupvalue(env.BulletFire, 1, true)
+	end)
+	pcall(function()
+		env.PlayAnimation("PresentReady", "PresentFire")
+	end)
+	pcall(env.BulletFire)
+	bulletCount = bulletCount + 1
+end
+
+local function killCooldown(env)
+	for i = 1, 10 do
+		local ok, _, val = pcall(debug.getupvalue, env.BulletFire, i)
+		if ok and type(val) == "number" and val > 0 and val < 1 then
+			pcall(debug.setupvalue, env.BulletFire, i, 0)
+		end
+	end
+end
+
+local function setCooldown(tool, rate)
+	local props = tool:FindFirstChild("Properties")
+	local fc = props and props:FindFirstChild("FireCooldown")
+	if fc then
+		local v = 1 / rate
+		if fc:IsA("ValueBase") and fc.Value ~= v then
+			pcall(function() fc.Value = v end)
+		end
+	end
+end
+
+local function applyFireRate1()
+	local ch = LP.Character
+	if ch then
+		for _, obj in ipairs(ch:GetChildren()) do
+			if obj:IsA("Tool") then setCooldown(obj, opts.FireRate) end
+		end
+	end
+	local bp = LP:FindFirstChild("Backpack")
+	if bp then
+		for _, obj in ipairs(bp:GetChildren()) do
+			if obj:IsA("Tool") then setCooldown(obj, opts.FireRate) end
+		end
+	end
+end
+
+local function applyFireRate2()
+	local ch = LP.Character
+	if ch then
+		for _, obj in ipairs(ch:GetChildren()) do
+			if obj:IsA("Tool") then setCooldown(obj, opts.FireRate2) end
+		end
+	end
+	local bp = LP:FindFirstChild("Backpack")
+	if bp then
+		for _, obj in ipairs(bp:GetChildren()) do
+			if obj:IsA("Tool") then setCooldown(obj, opts.FireRate2) end
+		end
+	end
+end
+
+local function playerNames()
+	local t = {}
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl ~= LP then
+			t[#t + 1] = pl.Name
+		end
+	end
+	return t
+end
+
+local function voteArg()
+	if not opts.VoteTarget then return nil end
+	local pl = Players:FindFirstChild(opts.VoteTarget)
+	if opts.VoteMode == "UserId" then
+		if pl then return pl.UserId end
+		return tonumber(opts.VoteTarget) or opts.VoteTarget
+	end
+	if pl then return pl.Name end
+	return opts.VoteTarget
+end
+
+local function voteOnce()
+	if not VoteEvent then return false, "找不到 RequestVoteKick" end
+	local arg = voteArg()
+	if not arg then return false, "未选择投票目标" end
+	local ok, res = pcall(function()
+		return VoteEvent:InvokeServer(arg)
+	end)
+	if ok then
+		opts.VoteSent = opts.VoteSent + 1
+		return true, res
+	end
+	return false, res
+end
+
+local function voteBurstOnce()
+	local okAll, lastErr = true, nil
+	for _ = 1, math.max(1, math.floor(opts.VoteBurst)) do
+		local ok, res = voteOnce()
+		if not ok then
+			okAll = false
+			lastErr = res
+		end
+		task.wait(0.03)
+	end
+	return okAll, lastErr
+end
+
+local function voteStart()
+	if voteRunning then return end
+	voteRunning = true
+	task.spawn(function()
+		while voteRunning do
+			local ok, err = pcall(voteBurstOnce)
+			if not ok then warn("投票异常：" .. tostring(err)) end
+			task.wait(opts.VoteDelay)
+		end
+	end)
+end
+
+local function voteStop()
+	voteRunning = false
+end
+
+local function setVote(state)
+	opts.VoteAuto = state
+	if state then voteStart() else voteStop() end
+end
+
+local function poseHook()
+	local char = LP.Character
+	local neck = char and char:FindFirstChild("Neck", true)
+	if neck == poseCache.neck and neckConn then return end
+	if neckConn then
+		pcall(function() neckConn:Disconnect() end)
+		neckConn = nil
+	end
+	poseCache.char = char
+	poseCache.neck = neck
+	if not neck then return end
+	poseCache.n0 = neck.C0
+	poseCache.base = CFrame.new(0, 1, 0) * R6_NECK_BASE
+	neckConn = neck:GetPropertyChangedSignal("C0"):Connect(function()
+		if opts.PoseOn and not applying then
+			poseApply()
+		end
+	end)
+end
+
+local function poseApply()
+	if not opts.PoseOn or applying then return end
+	poseHook()
+	local neck = poseCache.neck
+	if not neck or not poseCache.base then return end
+	applying = true
+	neck.C0 = CFrame.Angles(math.rad(opts.Pitch), 0, 0) * poseCache.base
+	applying = false
+end
+
+local function poseRestore()
+	if poseCache.neck and poseCache.n0 then
+		applying = true
+		poseCache.neck.C0 = poseCache.n0
+		applying = false
+	end
+end
+
+RunService.Stepped:Connect(function()
+	if opts.PoseOn then
+		pcall(poseApply)
+	end
+end)
+
+local function poseBind()
+	pcall(function() RunService:UnbindFromRenderStep(POSE_RENDER) end)
+	RunService:BindToRenderStep(POSE_RENDER, 301, poseApply)
+end
+
+local function poseUnbind()
+	pcall(function() RunService:UnbindFromRenderStep(POSE_RENDER) end)
+end
+
+local function setPose(state)
+	opts.PoseOn = state
+	if state then
+		poseHook()
+		poseApply()
+		poseBind()
+	else
+		poseUnbind()
+		poseRestore()
+	end
+end
+
+local function tpLoop()
+	local cam = workspace.CurrentCamera
+	local char = LP.Character
+	local head = char and char:FindFirstChild("Head")
+	if not cam or not head then return end
+	local dist = (cam.CFrame.Position - head.Position).Magnitude
+	if dist >= opts.TPDist then return end
+	local look = cam.CFrame.LookVector
+	local pos = head.Position - look * opts.TPDist + Vector3.new(0, 1, 0)
+	cam.CFrame = CFrame.lookAt(pos, pos + look)
+end
+
+local function tpBind()
+	pcall(function() RunService:UnbindFromRenderStep(TP_RENDER) end)
+	RunService:BindToRenderStep(TP_RENDER, Enum.RenderPriority.Camera.Value + 1, tpLoop)
+end
+
+local function tpUnbind()
+	pcall(function() RunService:UnbindFromRenderStep(TP_RENDER) end)
+end
+
+local function setTP(state)
+	opts.TPForce = state
+	if state then
+		if not origZoom then
+			origZoom = {min = LP.CameraMinZoomDistance, max = LP.CameraMaxZoomDistance}
+		end
+		LP.CameraMinZoomDistance = math.max(0.5, math.min(opts.TPDist, LP.CameraMaxZoomDistance))
+		tpBind()
+		tpLoop()
+	else
+		tpUnbind()
+		if origZoom then
+			LP.CameraMinZoomDistance = origZoom.min
+			LP.CameraMaxZoomDistance = origZoom.max
+		end
+	end
+end
+
+task.spawn(function()
+	while true do
+		local env = nil
+		if opts.InfAmmo then
+			local ok, e = pcall(getEnv)
+			env = ok and e or nil
+		end
+		if env then
+			pcall(fireRoutine, env)
+			task.wait(math.max(1 / math.max(opts.FireRate, 1), 0.001))
+		else
+			task.wait(0.1)
+		end
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not opts.InfAmmo2 then return end
+	local env = getEnv()
+	if not env then return end
+	if env ~= cooledEnv2 then
+		pcall(killCooldown, env)
+		cooledEnv2 = env
+	end
+	pcall(function()
+		debug.setupvalue(env.BulletFire, 1, true)
+	end)
+	pcall(function()
+		env.PlayAnimation("PresentReady", "PresentFire")
+	end)
+	pcall(env.BulletFire)
+	bulletCount2 = bulletCount2 + 1
+end)
+
+task.spawn(function()
+	while true do
+		if opts.RateOn then
+			pcall(applyFireRate1)
+		end
+		if opts.Rate2On then
+			pcall(applyFireRate2)
+		end
+		task.wait(0.1)
+	end
+end)
+
+local names = {"最近的一个"}
+local function refreshNames()
+	names = {"最近的一个"}
+	for _, item in ipairs(getList()) do
+		if not table.find(names, item.Name) then
+			table.insert(names, item.Name)
+		end
+	end
+end
+refreshNames()
+
+local parent = (gethui and gethui()) or game:GetService("CoreGui")
+local oldBalls = parent:FindFirstChild("MobileBalls")
+if oldBalls then oldBalls:Destroy() end
+
+local ballGui = Instance.new("ScreenGui")
+ballGui.Name = "MobileBalls"
+ballGui.ResetOnSpawn = false
+ballGui.IgnoreGuiInset = true
+ballGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ballGui.Parent = parent
+
+local doorBall
+local ballFree = false
+local dragState = nil
+
+local function defaultBallPos()
+	return UDim2.new(1, -20, 0.62, 0)
+end
+
+local function makeDoorBall()
+	local btn = Instance.new("TextButton")
+	btn.Name = "DoorBall"
+	btn.Size = UDim2.fromOffset(opts.BallSize, opts.BallSize)
+	btn.Position = defaultBallPos()
+	btn.AnchorPoint = Vector2.new(1, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+	btn.BackgroundTransparency = 0.15
+	btn.BorderSizePixel = 0
+	btn.AutoButtonColor = false
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = math.floor(opts.BallSize * 0.36)
+	btn.TextColor3 = Color3.fromRGB(235, 235, 235)
+	btn.Text = "门"
+	btn.Active = true
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0.5, 0)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1.5
+	stroke.Color = Color3.fromRGB(120, 220, 150)
+	stroke.Transparency = 0.15
+	stroke.Parent = btn
+
+	btn.Parent = ballGui
+
+	btn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			local abs = btn.AbsolutePosition
+			btn.AnchorPoint = Vector2.new(0, 0)
+			btn.Position = UDim2.fromOffset(abs.X, abs.Y)
+			ballFree = true
+			dragState = {btn = btn, start = input.Position, pos = Vector2.new(abs.X, abs.Y), moved = false}
+		end
+	end)
+
+	return btn
+end
+
+doorBall = makeDoorBall()
+
+UIS.InputChanged:Connect(function(input)
+	if not dragState then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	local d = input.Position - dragState.start
+	if d.Magnitude > 6 then dragState.moved = true end
+	if dragState.moved then
+		local btn = dragState.btn
+		local maxX = math.max(ballGui.AbsoluteSize.X - btn.AbsoluteSize.X, 0)
+		local maxY = math.max(ballGui.AbsoluteSize.Y - btn.AbsoluteSize.Y, 0)
+		btn.Position = UDim2.fromOffset(
+			math.clamp(dragState.pos.X + d.X, 0, maxX),
+			math.clamp(dragState.pos.Y + d.Y, 0, maxY)
+		)
+	end
+end)
+
+UIS.InputEnded:Connect(function(input)
+	if not dragState then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		local moved = dragState.moved
+		dragState = nil
+		if not moved then
+			local ok, err = pcall(fireDoors)
+			if not ok then warn("开门异常：" .. tostring(err)) end
+			doorBall.BackgroundColor3 = Color3.fromRGB(45, 110, 70)
+			task.delay(0.25, function()
+				doorBall.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+			end)
+		end
+	end
+end)
+
+local function refreshBall()
+	doorBall.Visible = opts.BallShow and opts.DoorBall
+end
+refreshBall()
+
+local Window = WindUI:CreateWindow({
+	Title = "idkname",
+	Icon = "hammer",
+	Author = "GarbageCollection",
+	Folder = "AutoRepair",
+	Size = UDim2.fromOffset(620, 540),
+	Theme = "Dark",
+	User = {
+		Enabled = true,
+		Callback = function()
+			WindUI:Notify({Title = "配置触发", Content = "已执行", Duration = 1.5})
+		end
+	},
+	SideBarWidth = 200,
+	ScrollBarEnabled = true
+})
+
+Window:Tag({Title = "3.4", Color = Color3.fromHex("#306aff")})
+
+local Tab = Window:Tab({Title = "修理", Icon = "wrench", Locked = false})
+
+Tab:Paragraph({
+	Title = "锤镐交替自动修",
+	Image = "nil",
+	ImageSize = 20,
+	Color = "Grey",
+	Buttons = {
+		{
+			Title = "停止",
+			Icon = "square",
+			Variant = "Tertiary",
+			Callback = function()
+				stopLoop()
+				WindUI:Notify({Title = "已停止", Content = "修理已停", Duration = 1.5})
+			end
+		}
+	}
+})
+
+Tab:Section({Title = "目标", TextXAlignment = "Left", TextSize = 17})
+
+Tab:Dropdown({
+	Title = "修理对象",
+	Values = names,
+	Value = "最近的一个",
+	Multi = false,
+	AllowNone = false,
+	Callback = function(option)
+		opts.Mode = option
+	end
+})
+
+Tab:Dropdown({
+	Title = "主武器",
+	Values = {"Hammer", "Shovel"},
+	Value = "Hammer",
+	Multi = false,
+	AllowNone = false,
+	Callback = function(option)
+		opts.Tool = option
+	end
+})
+
+Tab:Toggle({
+	Title = "换武器",
+	Desc = "每轮换一把",
+	Type = "Checkbox",
+	Default = true,
+	Callback = function(state)
+		opts.AltSwitch = state
+	end
+})
+
+Tab:Toggle({
+	Title = "自动选武器",
+	Desc = "按目标类型选锤镐",
+	Type = "Checkbox",
+	Default = true,
+	Callback = function(state)
+		opts.AutoTool = state
+	end
+})
+
+Tab:Section({Title = "速度", TextXAlignment = "Left", TextSize = 17})
+
+Tab:Slider({
+	Title = "间隔（秒）",
+	Step = 0.01,
+	Value = {Min = 0.2, Max = 1.0, Default = 0.4},
+	Callback = function(value)
+		opts.Interval = value
+	end
+})
+
+Tab:Slider({
+	Title = "距离（格）",
+	Step = 1,
+	Value = {Min = 3, Max = 30, Default = 8},
+	Callback = function(value)
+		opts.MaxDist = value
+	end
+})
+
+Tab:Toggle({
+	Title = "挥击动作",
+	Desc = "关闭更快",
+	Type = "Checkbox",
+	Default = true,
+	Callback = function(state)
+		opts.Animate = state
+	end
+})
+
+local RunToggle = Tab:Toggle({
+	Title = "自动修理",
+	Desc = "未启动",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		if state then
+			startLoop()
+			WindUI:Notify({Title = "已启动", Content = "开修", Icon = "check", Duration = 2})
+		else
+			stopLoop()
+			WindUI:Notify({Title = "已关闭", Content = "已停", Icon = "x", Duration = 2})
+		end
+	end
+})
+
+Tab:Button({
+	Title = "刷新列表",
+	Callback = function()
+		refreshNames()
+		WindUI:Notify({Title = "已刷新", Content = (#names - 1) .. " 种结构", Duration = 2})
+	end
+})
+
+local DoorTab = Window:Tab({Title = "开门", Icon = "door-open", Locked = false})
+
+DoorTab:Section({Title = "自动开门", TextXAlignment = "Left", TextSize = 17})
+
+DoorTab:Toggle({
+	Title = "自动开门",
+	Desc = "循环开门",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		setDoor(state)
+	end
+})
+
+DoorTab:Slider({
+	Title = "距离（格）",
+	Step = 1,
+	Value = {Min = 5, Max = 120, Default = 45},
+	Callback = function(value)
+		opts.DoorDist = value
+	end
+})
+
+DoorTab:Slider({
+	Title = "冷却（秒）",
+	Step = 0.1,
+	Value = {Min = 0.4, Max = 4, Default = 1.2},
+	Callback = function(value)
+		opts.DoorCd = value
+	end
+})
+
+DoorTab:Button({
+	Title = "开一次",
+	Callback = function()
+		local ok, err = pcall(fireDoors)
+		if ok then
+			WindUI:Notify({Title = "已触发", Content = #collectRemotes(false) .. " 个 Interact", Duration = 2})
+		else
+			WindUI:Notify({Title = "失败", Content = tostring(err), Duration = 2.5})
+		end
+	end
+})
+
+DoorTab:Button({
+	Title = "诊断门",
+	Callback = function()
+		local group = resolveGroup(true)
+		if not group then
+			WindUI:Notify({Title = "无", Content = "没有 Destructable", Duration = 3})
+			return
+		end
+		local list = collectRemotes(true)
+		local firstPath = #list > 0 and list[1].remote:GetFullName() or "无"
+		WindUI:Notify({
+			Title = "诊断",
+			Content = string.format("%s | %d 个 | %s", group:GetFullName(), #list, firstPath),
+			Duration = 6
+		})
+	end
+})
+
+local PoseTab = Window:Tab({Title = "姿势", Icon = "user", Locked = false})
+
+PoseTab:Section({Title = "头部", TextXAlignment = "Left", TextSize = 17})
+
+PoseTab:Toggle({
+	Title = "固定头部",
+	Desc = "锁在身体上",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		setPose(state)
+	end
+})
+
+PoseTab:Slider({
+	Title = "角度",
+	Step = 5,
+	Value = {Min = -90, Max = 90, Default = 0},
+	Callback = function(value)
+		opts.Pitch = value
+		if opts.PoseOn then poseApply() end
+	end
+})
+
+PoseTab:Button({
+	Title = "重置基准",
+	Callback = function()
+		poseCache.neck = nil
+		if neckConn then
+			pcall(function() neckConn:Disconnect() end)
+			neckConn = nil
+		end
+		if opts.PoseOn then
+			poseHook()
+			poseApply()
+		end
+		WindUI:Notify({Title = "已重置", Content = "重新取基准", Duration = 1.5})
+	end
+})
+
+local ViewTab = Window:Tab({Title = "视角", Icon = "video", Locked = false})
+
+ViewTab:Section({Title = "相机", TextXAlignment = "Left", TextSize = 17})
+
+ViewTab:Toggle({
+	Title = "强制第三人称",
+	Desc = "防切第一人称",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		setTP(state)
+	end
+})
+
+ViewTab:Slider({
+	Title = "相机距离",
+	Step = 1,
+	Value = {Min = 4, Max = 20, Default = 7},
+	Callback = function(value)
+		opts.TPDist = value
+		if opts.TPForce then
+			LP.CameraMinZoomDistance = math.max(0.5, math.min(value, LP.CameraMaxZoomDistance))
+			tpLoop()
+		end
+	end
+})
+
+ViewTab:Button({
+	Title = "校正相机",
+	Callback = function()
+		if opts.TPForce then
+			tpLoop()
+			WindUI:Notify({Title = "已校正", Content = "已推回", Duration = 1.5})
+		else
+			WindUI:Notify({Title = "未开启", Content = "先开开关", Duration = 2})
+		end
+	end
+})
+
+local AmmoTab = Window:Tab({Title = "无限子弹", Icon = "crosshair", Locked = false})
+
+AmmoTab:Section({Title = "方法一", TextXAlignment = "Left", TextSize = 17})
+
+local InfToggle
+
+InfToggle = AmmoTab:Toggle({
+	Title = "无限子弹",
+	Desc = "按射速自动开火",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		opts.InfAmmo = state
+		WindUI:Notify({
+			Title = "无限子弹",
+			Content = state and "已开" or "已关",
+			Icon = state and "check" or "x",
+			Duration = 2
+		})
+	end
+})
+
+AmmoTab:Toggle({
+	Title = "改射速",
+	Desc = "改写 FireCooldown",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		opts.RateOn = state
+		pcall(applyFireRate1)
+		WindUI:Notify({
+			Title = "射速",
+			Content = state and "已开" or "已关",
+			Icon = state and "check" or "x",
+			Duration = 2
+		})
+	end
+})
+
+AmmoTab:Slider({
+	Title = "射速/秒",
+	Step = 1,
+	Value = {Min = 1, Max = 1000, Default = 60},
+	Callback = function(value)
+		opts.FireRate = value
+		if opts.RateOn then pcall(applyFireRate1) end
+		WindUI:Notify({Title = "射速", Content = value .. " 发/秒", Duration = 1})
+	end
+})
+
+AmmoTab:Section({Title = "方法二", TextXAlignment = "Left", TextSize = 17})
+
+local InfToggle2
+
+InfToggle2 = AmmoTab:Toggle({
+	Title = "无限子弹·二",
+	Desc = "每帧开火",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		opts.InfAmmo2 = state
+		cooledEnv2 = nil
+		WindUI:Notify({
+			Title = "无限子弹·二",
+			Content = state and "已开" or "已关",
+			Icon = state and "check" or "x",
+			Duration = 2
+		})
+	end
+})
+
+AmmoTab:Toggle({
+	Title = "改射速·二",
+	Desc = "改写 FireCooldown",
+	Type = "Checkbox",
+	Default = true,
+	Callback = function(state)
+		opts.Rate2On = state
+		pcall(applyFireRate2)
+		WindUI:Notify({
+			Title = "射速·二",
+			Content = state and "已开" or "已关",
+			Icon = state and "check" or "x",
+			Duration = 2
+		})
+	end
+})
+
+AmmoTab:Slider({
+	Title = "射速/秒·二",
+	Step = 1,
+	Value = {Min = 1, Max = 1000, Default = 500},
+	Callback = function(value)
+		opts.FireRate2 = value
+		if opts.Rate2On then pcall(applyFireRate2) end
+		WindUI:Notify({Title = "射速·二", Content = value .. " 发/秒", Duration = 1})
+	end
+})
+
+AmmoTab:Section({Title = "工具", TextXAlignment = "Left", TextSize = 17})
+
+AmmoTab:Button({
+	Title = "开一枪",
+	Callback = function()
+		local env = getEnv()
+		if env then
+			local ok = pcall(fireRoutine, env)
+			WindUI:Notify({Title = ok and "已开火" or "失败", Content = bulletCount .. " 发", Duration = 2})
+		else
+			WindUI:Notify({Title = "取不到", Content = "没拿火器或 getsenv 不可用", Duration = 3})
+		end
+	end
+})
+
+AmmoTab:Button({
+	Title = "诊断火器",
+	Callback = function()
+		local ch = LP.Character
+		local h = ch and ch:FindFirstChild("FirearmHandler")
+		if not h then
+			WindUI:Notify({Title = "诊断", Content = "无 FirearmHandler", Duration = 3})
+			return
+		end
+		local envDesc = type(getsenv) ~= "function" and "getsenv不可用" or (getEnv() and "BulletFire 可用" or "取不到 BulletFire")
+		local tools = {}
+		if ch then
+			for _, o in ipairs(ch:GetChildren()) do
+				if o:IsA("Tool") then table.insert(tools, o.Name) end
+			end
+		end
+		WindUI:Notify({
+			Title = "诊断",
+			Content = string.format("%s | %s | %s", h.ClassName, envDesc, #tools > 0 and table.concat(tools, "/") or "空手"),
+			Duration = 6
+		})
+	end
+})
+
+local VoteTab = Window:Tab({Title = "投票", Icon = "hand", Locked = false})
+
+VoteTab:Section({Title = "自动投票", TextXAlignment = "Left", TextSize = 17})
+
+local function voteListNow()
+	local list = playerNames()
+	if #list == 0 then
+		return {"（暂无）"}
+	end
+	return list
+end
+
+local VoteDropdown
+
+VoteDropdown = VoteTab:Dropdown({
+	Title = "目标",
+	Values = voteListNow(),
+	Value = nil,
+	Multi = false,
+	AllowNone = true,
+	Callback = function(option)
+		opts.VoteTarget = option
+	end
+})
+
+VoteTab:Dropdown({
+	Title = "参数",
+	Values = {"玩家名字", "UserId"},
+	Value = "玩家名字",
+	Multi = false,
+	AllowNone = false,
+	Callback = function(option)
+		opts.VoteMode = option
+	end
+})
+
+local VoteToggle
+
+VoteToggle = VoteTab:Toggle({
+	Title = "自动投票",
+	Desc = "连续投",
+	Type = "Checkbox",
+	Default = false,
+	Callback = function(state)
+		setVote(state)
+	end
+})
+
+VoteTab:Slider({
+	Title = "间隔（秒）",
+	Step = 0.05,
+	Value = {Min = 0.1, Max = 3, Default = 0.6},
+	Callback = function(value)
+		opts.VoteDelay = value
+	end
+})
+
+VoteTab:Slider({
+	Title = "连发次数",
+	Step = 1,
+	Value = {Min = 1, Max = 20, Default = 3},
+	Callback = function(value)
+		opts.VoteBurst = value
+	end
+})
+
+VoteTab:Button({
+	Title = "投一次",
+	Callback = function()
+		local ok, res = voteOnce()
+		if ok then
+			WindUI:Notify({Title = "已投", Content = tostring(opts.VoteTarget) .. " " .. tostring(res), Duration = 2})
+		else
+			WindUI:Notify({Title = "失败", Content = tostring(res), Duration = 2.5})
+		end
+	end
+})
+
+VoteTab:Button({
+	Title = "刷新列表",
+	Callback = function()
+		local list = voteListNow()
+		pcall(function() VoteDropdown:Refresh(list) end)
+		WindUI:Notify({Title = "已刷新", Content = #list .. " 人", Duration = 2})
+	end
+})
+
+VoteTab:Button({
+	Title = "诊断投票",
+	Callback = function()
+		WindUI:Notify({
+			Title = "诊断",
+			Content = VoteEvent and (VoteEvent.ClassName) or "无 RequestVoteKick",
+			Duration = 5
+		})
+	end
+})
+
+local BallTab = Window:Tab({Title = "悬浮球", Icon = "circle-dot", Locked = false})
+
+BallTab:Section({Title = "开门球", TextXAlignment = "Left", TextSize = 17})
+
+BallTab:Toggle({
+	Title = "显示开门球",
+	Desc = "点一下开一次",
+	Type = "Checkbox",
+	Default = true,
+	Callback = function(state)
+		opts.DoorBall = state
+		refreshBall()
+	end
+})
+
+BallTab:Button({
+	Title = "球归位",
+	Callback = function()
+		ballFree = false
+		doorBall.AnchorPoint = Vector2.new(1, 0)
+		doorBall.Position = defaultBallPos()
+		WindUI:Notify({Title = "已归位", Content = "回右侧", Duration = 2})
+	end
+})
+
+LP.CharacterAdded:Connect(function()
+	poseCache.neck = nil
+	cooledEnv2 = nil
+	if opts.PoseOn then
+		poseHook()
+		poseApply()
+		poseBind()
+	end
+	if opts.TPForce then
+		task.wait(0.5)
+		if origZoom then
+			LP.CameraMinZoomDistance = math.max(0.5, math.min(opts.TPDist, LP.CameraMaxZoomDistance))
+		end
+		tpBind()
+		tpLoop()
+	end
+end)
+
+refreshBall()
+
+task.spawn(function()
+	while task.wait(0.4) do
+		local item, d = nearest(opts.Mode, opts.MaxDist)
+		if running then
+			if item then
+				RunToggle:SetDesc(string.format("%s %.1f 格 下一把 %s", item.Name, d, resolveTool(item.Name, swingIndex)))
+			else
+				RunToggle:SetDesc("附近无目标")
+			end
+		else
+			RunToggle:SetDesc("未启动")
+		end
+
+		if opts.InfAmmo then
+			local env = getEnv()
+			InfToggle:SetDesc(env and string.format("%d 发 | %d 发/秒", bulletCount, opts.FireRate) or "没拿火器")
+		else
+			InfToggle:SetDesc("按射速自动开火")
+		end
+
+		if opts.InfAmmo2 then
+			local env = getEnv()
+			InfToggle2:SetDesc(env and string.format("%d 发 | 每帧开火", bulletCount2) or "没拿火器")
+		else
+			InfToggle2:SetDesc("每帧开火")
+		end
+	end
+end)
