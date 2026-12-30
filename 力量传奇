@@ -1,0 +1,187 @@
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+WindUI.TransparencyValue = 0.2
+WindUI:SetTheme("Dark")
+
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local POSITIONS = {
+	{2213, 3, 910},
+	{-2564, 3, -553},
+	{-8617, 13, -5748},
+	{-136, 3, -271},
+	{4663, 997, -3692},
+	{-4735, 54, 5546},
+	{-7931, 0, 2981},
+}
+
+local tweenTime = 1.5
+local waitTime = 0.5
+local running = false
+
+local muscleEnabled = false
+local muscleInterval = 0.05
+local muscleRepeat = 5
+local muscleEvent
+
+local function getHRP()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function tweenTo(pos, duration)
+	local hrp = getHRP()
+	if not hrp then return false end
+	local target = CFrame.new(pos[1], pos[2], pos[3])
+	local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {CFrame = target})
+	tween:Play()
+	tween.Completed:Wait()
+	return true
+end
+
+local function startAuto()
+	if running then return end
+	running = true
+	task.spawn(function()
+		for i, pos in ipairs(POSITIONS) do
+			if not running then break end
+			tweenTo(pos, tweenTime)
+			task.wait(waitTime)
+		end
+		running = false
+	end)
+end
+
+task.spawn(function()
+	muscleEvent = LocalPlayer:WaitForChild("muscleEvent", 15)
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(muscleInterval)
+		if muscleEnabled and muscleEvent then
+			pcall(function()
+				for i = 1, muscleRepeat do
+					muscleEvent:FireServer("rep")
+					if i < muscleRepeat then task.wait(0.005) end
+				end
+			end)
+		end
+	end
+end)
+
+local Window = WindUI:CreateWindow({
+	Title = "idknamegg",
+	Icon = "gem",
+	Author = "idknamegg",
+	Folder = "idknamegg",
+	Size = UDim2.fromOffset(700, 500),
+	Theme = "Dark",
+	User = {
+		Enabled = true,
+		Callback = function()
+			WindUI:Notify({Title = "配置", Content = "已保存", Duration = 1.5})
+		end
+	},
+	SideBarWidth = 220,
+	ScrollBarEnabled = true
+})
+
+Window:Tag({
+	Title = "1.0",
+	Color = Color3.fromHex("#306aff")
+})
+
+local GemTab = Window:Tab({
+	Title = "自动宝石",
+	Icon = "gem",
+	Locked = false
+})
+
+GemTab:Section({Title = "设置", TextXAlignment = "Left", TextSize = 17})
+
+GemTab:Slider({
+	Title = "Tween时长",
+	Step = 0.1,
+	Value = {Min = 0.1, Max = 5, Default = 1.5},
+	Callback = function(v) tweenTime = v end
+})
+
+GemTab:Slider({
+	Title = "停留",
+	Step = 0.1,
+	Value = {Min = 0, Max = 5, Default = 0.5},
+	Callback = function(v) waitTime = v end
+})
+
+GemTab:Button({
+	Title = "开始",
+	Callback = function()
+		startAuto()
+		WindUI:Notify({Title = "自动宝石", Content = "已开始", Duration = 1.5})
+	end
+})
+
+GemTab:Button({
+	Title = "停止",
+	Callback = function()
+		running = false
+		WindUI:Notify({Title = "自动宝石", Content = "已停止", Duration = 1.5})
+	end
+})
+
+local MuscleTab = Window:Tab({
+	Title = "锻炼",
+	Icon = "dumbbell",
+	Locked = false
+})
+
+MuscleTab:Section({Title = "自动锻炼", TextXAlignment = "Left", TextSize = 17})
+
+MuscleTab:Toggle({
+	Title = "自动锻炼",
+	Desc = "周期触发 + 加速",
+	Default = false,
+	Callback = function(state)
+		muscleEnabled = state
+		WindUI:Notify({
+			Title = "锻炼",
+			Content = state and "已开" or "已关",
+			Icon = state and "check" or "x",
+			Duration = 1.5
+		})
+	end
+})
+
+MuscleTab:Slider({
+	Title = "间隔",
+	Step = 0.01,
+	Value = {Min = 0.01, Max = 1, Default = 0.05},
+	Callback = function(v) muscleInterval = v end
+})
+
+MuscleTab:Slider({
+	Title = "次数",
+	Step = 1,
+	Value = {Min = 1, Max = 50, Default = 5},
+	Callback = function(v) muscleRepeat = v end
+})
+
+MuscleTab:Button({
+	Title = "触发一次",
+	Callback = function()
+		if muscleEvent then
+			pcall(function()
+				for i = 1, muscleRepeat do
+					muscleEvent:FireServer("rep")
+					if i < muscleRepeat then task.wait(0.005) end
+				end
+			end)
+			WindUI:Notify({Title = "锻炼", Content = "已触发", Duration = 1.5})
+		else
+			WindUI:Notify({Title = "锻炼", Content = "未找到事件", Duration = 2})
+		end
+	end
+})
